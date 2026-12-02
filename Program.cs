@@ -1,8 +1,17 @@
-using System.Text;
 using System.Text.Json;
+using ReportAutomation;
 
 var inputPath = args.ElementAtOrDefault(0) ?? "sample-data.json";
 var outputDirectory = args.ElementAtOrDefault(1) ?? "output";
+if (args.Length > 4 ||
+    (args.Length > 2 && !DateOnly.TryParseExact(args[2], "yyyy-MM-dd", out _)) ||
+    (args.Length > 3 && !DateOnly.TryParseExact(args[3], "yyyy-MM-dd", out _)))
+{
+    Console.Error.WriteLine("Usage: dotnet run -- [input.json] [output-dir] [from yyyy-MM-dd] [to yyyy-MM-dd]");
+    return 1;
+}
+var from = args.Length > 2 ? DateOnly.ParseExact(args[2], "yyyy-MM-dd") : (DateOnly?)null;
+var to = args.Length > 3 ? DateOnly.ParseExact(args[3], "yyyy-MM-dd") : (DateOnly?)null;
 
 if (!File.Exists(inputPath))
 {
@@ -16,50 +25,37 @@ try
     entries = JsonSerializer.Deserialize<List<ReportEntry>>(File.ReadAllText(inputPath),
         new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
 }
-catch (JsonException exception)
+catch (Exception exception) when (exception is JsonException or IOException)
 {
     Console.Error.WriteLine($"Invalid JSON: {exception.Message}");
     return 1;
 }
 
-if (entries.Any(x => string.IsNullOrWhiteSpace(x.Category) ||
-                     string.IsNullOrWhiteSpace(x.Status)))
+try
 {
-    Console.Error.WriteLine("Every row needs a category and status.");
+    var report = ReportBuilder.Build(entries, from, to);
+    Directory.CreateDirectory(outputDirectory);
+    WriteAtomically(Path.Combine(outputDirectory, "report.md"), report.Markdown);
+    WriteAtomically(Path.Combine(outputDirectory, "summary.csv"), report.Csv);
+    Console.WriteLine($"Wrote {report.Records} records and {report.Rows} summary rows to {outputDirectory}.");
+    return 0;
+}
+catch (ArgumentException exception)
+{
+    Console.Error.WriteLine(exception.Message);
     return 1;
 }
 
-var summary = entries
-    .GroupBy(x => new { x.Category, x.Status })
-    .Select(group => new SummaryRow(group.Key.Category, group.Key.Status, group.Count()))
-    .OrderBy(x => x.Category).ThenBy(x => x.Status)
-    .ToArray();
-
-Directory.CreateDirectory(outputDirectory);
-var markdown = new StringBuilder();
-markdown.AppendLine("# Sample Operations Report");
-markdown.AppendLine();
-markdown.AppendLine($"Records: {entries.Count}");
-markdown.AppendLine();
-markdown.AppendLine("| Category | Status | Count |");
-markdown.AppendLine("| --- | --- | ---: |");
-foreach (var row in summary)
-    markdown.AppendLine($"| {row.Category.Replace("|", "\\|")} | {row.Status.Replace("|", "\\|")} | {row.Count} |");
-
-File.WriteAllText(Path.Combine(outputDirectory, "report.md"), markdown.ToString());
-var csv = new StringBuilder("Category,Status,Count\n");
-foreach (var row in summary)
-    csv.AppendLine($"{Csv(row.Category)},{Csv(row.Status)},{row.Count}");
-File.WriteAllText(Path.Combine(outputDirectory, "summary.csv"), csv.ToString());
-
-Console.WriteLine($"Wrote {summary.Length} summary rows to {outputDirectory}.");
-return 0;
-
-static string Csv(string value)
+static void WriteAtomically(string path, string content)
 {
-    var safe = value.Length > 0 && "=+-@".Contains(value[0]) ? "'" + value : value;
-    return "\"" + safe.Replace("\"", "\"\"") + "\"";
+    var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+    try
+    {
+        File.WriteAllText(temporary, content);
+        File.Move(temporary, path, overwrite: true);
+    }
+    finally
+    {
+        if (File.Exists(temporary)) File.Delete(temporary);
+    }
 }
-
-record ReportEntry(string Category, string Status, DateOnly Date);
-record SummaryRow(string Category, string Status, int Count);
